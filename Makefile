@@ -110,14 +110,20 @@ endif
 
 .PHONY: strip-lto
 strip-lto: ## Strip LLVM LTO bitcode from prebuilt Bitwarden SDK static lib (workaround for newer Go toolchains).
-	@go mod download github.com/bitwarden/sdk-go/v2 >/dev/null 2>&1 || true
+	@go mod download github.com/bitwarden/sdk-go/v2 >/dev/null 2>&1
 	@modcache=$$(go env GOMODCACHE); \
 	find "$$modcache/github.com/bitwarden/sdk-go" -type f -name 'libbitwarden_c.a' 2>/dev/null | while read -r lib; do \
-		chmod u+w "$$lib" 2>/dev/null || true; \
+		chmod u+w "$$(dirname "$$lib")" "$$lib" 2>/dev/null; \
 		if command -v objcopy >/dev/null 2>&1; then \
-			objcopy --remove-section=.llvmbc --remove-section=.llvm.lto "$$lib" 2>/dev/null || true; \
+			objcopy -w \
+				--remove-section='.llvmbc' \
+				--remove-section='.llvmcmd' \
+				--remove-section='.llvm.lto*' \
+				--remove-section='.gnu.lto_*' \
+				--remove-section='.gnu.debuglto_*' \
+				"$$lib" 2>/dev/null || true; \
 		elif command -v strip >/dev/null 2>&1; then \
-			strip -R .llvmbc -R .llvm.lto "$$lib" 2>/dev/null || true; \
+			strip -R .llvmbc -R .llvmcmd -R .llvm.lto "$$lib" 2>/dev/null || true; \
 		fi; \
 	done
 
