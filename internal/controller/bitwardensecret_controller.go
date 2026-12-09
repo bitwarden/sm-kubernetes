@@ -192,6 +192,17 @@ func (r *BitwardenSecretReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 
 			r.Get(ctx, namespacedK8sSecret, k8sSecret) //Ensuring we have the latest version of the object.
 
+		} else if err != nil {
+			logError := r.LogError(logger, ctx, bwSecret, err, "Failed to get K8s secret")
+			return ctrl.Result{
+				RequeueAfter: time.Duration(r.RefreshIntervalSeconds) * time.Second,
+			}, logError
+		} else if !IsK8sSecretManagedBy(bwSecret, k8sSecret) {
+			err := fmt.Errorf("secret %s/%s is not managed by BitwardenSecret %s/%s", namespacedK8sSecret.Namespace, namespacedK8sSecret.Name, bwSecret.Namespace, bwSecret.Name)
+			logError := r.LogError(logger, ctx, bwSecret, err, "Refusing to update an existing K8s secret")
+			return ctrl.Result{
+				RequeueAfter: time.Duration(r.RefreshIntervalSeconds) * time.Second,
+			}, logError
 		}
 
 		secretDeepCopy := k8sSecret.DeepCopy() //Need a copy of the original
@@ -230,6 +241,19 @@ func (r *BitwardenSecretReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	return ctrl.Result{
 		RequeueAfter: time.Duration(r.RefreshIntervalSeconds) * time.Second,
 	}, nil
+}
+
+// IsK8sSecretManagedBy reports whether an existing K8s secret may be written by the given
+// BitwardenSecret: the BitwardenSecret is its controller, or the secret carries the
+// BitwardenSecret's UID in the LabelBwSecret label.
+func IsK8sSecretManagedBy(bwSecret *operatorsv1.BitwardenSecret, k8sSecret *corev1.Secret) bool {
+	if bwSecret.UID == "" {
+		return false
+	}
+	if metav1.IsControlledBy(k8sSecret, bwSecret) {
+		return true
+	}
+	return k8sSecret.Labels[LabelBwSecret] == string(bwSecret.UID)
 }
 
 // SetupWithManager sets up the controller with the Manager.
