@@ -1,6 +1,7 @@
 name: Test with sdk-sm
 
 on:
+  pull_request:
   workflow_dispatch:
     inputs:
       sdk_sm_ref:
@@ -24,8 +25,8 @@ jobs:
       packages: read
     env:
       _IMAGE_NAME: sm-operator-sdk-sm-test
-      _SDK_SM_REF: ${{ inputs.sdk_sm_ref }}
-      _SDK_SM_REPOSITORY: ${{ inputs.sdk_sm_repository }}
+      _SDK_SM_REF: ${{ inputs.sdk_sm_ref || 'main' }}
+      _SDK_SM_REPOSITORY: ${{ inputs.sdk_sm_repository || 'bitwarden/sdk-sm' }}
 
     steps:
       - name: Check out sm-kubernetes repo
