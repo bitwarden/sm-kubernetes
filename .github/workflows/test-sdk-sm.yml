@@ -84,6 +84,7 @@ jobs:
             exit 1
           fi
 
+          mkdir -p "$GITHUB_WORKSPACE/hack/libbitwarden_c"
           cp "$lib_path" "$GITHUB_WORKSPACE/hack/libbitwarden_c/libbitwarden_c.a"
 
       - name: Set up Docker Buildx
