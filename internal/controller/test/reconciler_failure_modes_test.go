@@ -166,6 +166,95 @@ var _ = Describe("BitwardenSecret Reconciler - Failure Mode Tests", Ordered, fun
 		Expect(result.RequeueAfter).To(Equal(time.Duration(fixture.Reconciler.RefreshIntervalSeconds) * time.Second))
 	})
 
+	It("should report a failure to get the target secret without writing it", func() {
+		fixture.SetupDefaultCtrlMocks(false, nil)
+
+		_, err := fixture.CreateDefaultAuthSecret(namespace)
+		Expect(err).NotTo(HaveOccurred())
+
+		bwSecret, err := fixture.CreateDefaultBitwardenSecret(namespace, fixture.SecretMap)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(bwSecret).NotTo(BeNil())
+
+		var failedSyncMessage string
+
+		fixture.WithMockK8sClient(testContext, func(client *mocks.MockClient, statusWriter *mocks.MockStatusWriter) {
+			// Mock Get for BitwardenSecret
+			client.EXPECT().
+				Get(gomock.Any(), gomock.Eq(types.NamespacedName{Name: testutils.BitwardenSecretName, Namespace: namespace}), gomock.AssignableToTypeOf(&operatorsv1.BitwardenSecret{})).
+				DoAndReturn(func(ctx context.Context, key types.NamespacedName, obj any, opts ...any) error {
+					bw := obj.(*operatorsv1.BitwardenSecret)
+					*bw = operatorsv1.BitwardenSecret{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:      testutils.BitwardenSecretName,
+							Namespace: namespace,
+							UID:       bwSecret.UID,
+						},
+						Spec: operatorsv1.BitwardenSecretSpec{
+							AuthToken: operatorsv1.AuthToken{
+								SecretName: testutils.AuthSecretName,
+								SecretKey:  testutils.AuthSecretKey,
+							},
+							SecretName:     testutils.SynchronizedSecretName,
+							OrganizationId: fixture.OrgId,
+							SecretMap:      fixture.SecretMap,
+						},
+					}
+					return nil
+				}).
+				AnyTimes()
+
+			// Mock Get for auth secret
+			client.EXPECT().
+				Get(gomock.Any(), gomock.Eq(types.NamespacedName{Name: testutils.AuthSecretName, Namespace: namespace}), gomock.AssignableToTypeOf(&corev1.Secret{})).
+				DoAndReturn(func(ctx context.Context, key types.NamespacedName, obj any, opts ...any) error {
+					secret := obj.(*corev1.Secret)
+					secret.ObjectMeta = metav1.ObjectMeta{
+						Name:      testutils.AuthSecretName,
+						Namespace: namespace,
+					}
+					secret.Data = map[string][]byte{
+						testutils.AuthSecretKey: []byte(testutils.AuthSecretValue),
+					}
+					return nil
+				}).
+				AnyTimes()
+
+			// Mock Get for target secret (server error other than not found)
+			client.EXPECT().
+				Get(gomock.Any(), gomock.Eq(types.NamespacedName{Name: testutils.SynchronizedSecretName, Namespace: namespace}), gomock.AssignableToTypeOf(&corev1.Secret{})).
+				Return(errors.NewServiceUnavailable("secret get failed")).
+				AnyTimes()
+
+			client.EXPECT().
+				Create(gomock.Any(), gomock.Any(), gomock.Any()).
+				Times(0)
+
+			client.EXPECT().
+				Patch(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+				Times(0)
+
+			statusWriter.EXPECT().
+				Update(gomock.Any(), gomock.AssignableToTypeOf(&operatorsv1.BitwardenSecret{}), gomock.Any()).
+				DoAndReturn(func(ctx context.Context, obj any, opts ...any) error {
+					bw := obj.(*operatorsv1.BitwardenSecret)
+					if condition := apimeta.FindStatusCondition(bw.Status.Conditions, "FailedSync"); condition != nil {
+						failedSyncMessage = condition.Message
+					}
+					return nil
+				}).
+				AnyTimes()
+		})
+
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Name: testutils.BitwardenSecretName, Namespace: namespace}}
+
+		result, err := fixture.Reconciler.Reconcile(fixture.Ctx, req)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("secret get failed"))
+		Expect(result.RequeueAfter).To(Equal(time.Duration(fixture.Reconciler.RefreshIntervalSeconds) * time.Second))
+		Expect(failedSyncMessage).To(ContainSubstring("secret get failed"))
+	})
+
 	It("should handle a secret patch failure", func() {
 		fixture.SetupDefaultCtrlMocks(false, nil)
 
@@ -198,6 +287,7 @@ var _ = Describe("BitwardenSecret Reconciler - Failure Mode Tests", Ordered, fun
 						ObjectMeta: metav1.ObjectMeta{
 							Name:      testutils.BitwardenSecretName, // "bw-secret"
 							Namespace: namespace,
+							UID:       bwSecret.UID,
 						},
 						Spec: operatorsv1.BitwardenSecretSpec{
 							AuthToken: operatorsv1.AuthToken{
@@ -229,10 +319,16 @@ var _ = Describe("BitwardenSecret Reconciler - Failure Mode Tests", Ordered, fun
 				}).
 				AnyTimes()
 
-				// Mock Get for target secret (not found)
+				// Mock Get for target secret (existing, labeled for this BitwardenSecret)
 			client.EXPECT().
 				Get(gomock.Any(), gomock.Eq(types.NamespacedName{Name: testutils.SynchronizedSecretName, Namespace: namespace}), gomock.AssignableToTypeOf(&corev1.Secret{})).
 				DoAndReturn(func(ctx context.Context, key types.NamespacedName, obj any, opts ...any) error {
+					secret := obj.(*corev1.Secret)
+					secret.ObjectMeta = metav1.ObjectMeta{
+						Name:      testutils.SynchronizedSecretName,
+						Namespace: namespace,
+						Labels:    map[string]string{controller.LabelBwSecret: string(bwSecret.UID)},
+					}
 					return nil
 				}).
 				AnyTimes()
@@ -271,12 +367,16 @@ var _ = Describe("BitwardenSecret Reconciler - Failure Mode Tests", Ordered, fun
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      testutils.SynchronizedSecretName,
 				Namespace: namespace,
+				Labels:    map[string]string{controller.LabelBwSecret: string(bwSecret.UID)},
 			},
 			Data: map[string][]byte{
 				"old-key": []byte("old-value"),
 			},
 		}
 		Expect(fixture.K8sClient.Create(fixture.Ctx, existingSecret)).Should(Succeed())
+		Eventually(func() error {
+			return fixture.K8sClient.Get(fixture.Ctx, types.NamespacedName{Name: testutils.SynchronizedSecretName, Namespace: namespace}, &corev1.Secret{})
+		}).Should(Succeed())
 
 		// Mock SetK8sSecretAnnotations to fail by overriding the function
 		originalSetK8sSecretAnnotations := fixture.Reconciler.SetK8sSecretAnnotations

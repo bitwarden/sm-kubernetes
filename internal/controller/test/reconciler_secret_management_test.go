@@ -17,6 +17,8 @@ import (
 	operatorsv1 "github.com/bitwarden/sm-kubernetes/api/v1"
 	"github.com/bitwarden/sm-kubernetes/internal/controller"
 	"github.com/bitwarden/sm-kubernetes/internal/controller/test/testutils"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	//+kubebuilder:scaffold:imports
 )
@@ -73,7 +75,7 @@ var _ = Describe("BitwardenSecret Reconciler - Secret Management Tests", Ordered
 		})
 	})
 
-	It("should update an existing Kubernetes secret", func() {
+	It("should update an existing Kubernetes secret labeled for this BitwardenSecret", func() {
 		fixture.SetupDefaultCtrlMocks(false, nil)
 
 		_, err := fixture.CreateDefaultAuthSecret(namespace)
@@ -88,12 +90,16 @@ var _ = Describe("BitwardenSecret Reconciler - Secret Management Tests", Ordered
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      testutils.SynchronizedSecretName,
 				Namespace: namespace,
+				Labels:    map[string]string{controller.LabelBwSecret: string(bwSecret.UID)},
 			},
 			Data: map[string][]byte{
 				"old-key": []byte("old-value"),
 			},
 		}
 		Expect(fixture.K8sClient.Create(fixture.Ctx, existingSecret)).Should(Succeed())
+		Eventually(func() error {
+			return fixture.K8sClient.Get(fixture.Ctx, types.NamespacedName{Name: testutils.SynchronizedSecretName, Namespace: namespace}, &corev1.Secret{})
+		}).Should(Succeed())
 
 		req := reconcile.Request{NamespacedName: types.NamespacedName{Name: testutils.BitwardenSecretName, Namespace: namespace}}
 
@@ -116,6 +122,132 @@ var _ = Describe("BitwardenSecret Reconciler - Secret Management Tests", Ordered
 			g.Expect(condition).NotTo(BeNil())
 			g.Expect(condition.Status).To(Equal(metav1.ConditionTrue))
 		})
+	})
+
+	It("should update an existing Kubernetes secret controlled by this BitwardenSecret", func() {
+		fixture.SetupDefaultCtrlMocks(false, nil)
+
+		_, err := fixture.CreateDefaultAuthSecret(namespace)
+		Expect(err).NotTo(HaveOccurred())
+
+		bwSecret, err := fixture.CreateDefaultBitwardenSecret(namespace, fixture.SecretMap)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(bwSecret).NotTo(BeNil())
+
+		existingSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      testutils.SynchronizedSecretName,
+				Namespace: namespace,
+			},
+			Data: map[string][]byte{
+				"old-key": []byte("old-value"),
+			},
+		}
+		Expect(ctrl.SetControllerReference(bwSecret, existingSecret, fixture.Reconciler.Scheme)).Should(Succeed())
+		Expect(fixture.K8sClient.Create(fixture.Ctx, existingSecret)).Should(Succeed())
+		Eventually(func() error {
+			return fixture.K8sClient.Get(fixture.Ctx, types.NamespacedName{Name: testutils.SynchronizedSecretName, Namespace: namespace}, &corev1.Secret{})
+		}).Should(Succeed())
+
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Name: testutils.BitwardenSecretName, Namespace: namespace}}
+
+		_, err = fixture.Reconciler.Reconcile(fixture.Ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+
+		Eventually(func(g Gomega) {
+			updatedSecret := &corev1.Secret{}
+			g.Expect(fixture.K8sClient.Get(fixture.Ctx, types.NamespacedName{Name: testutils.SynchronizedSecretName, Namespace: namespace}, updatedSecret)).Should(Succeed())
+			g.Expect(len(updatedSecret.Data)).To(Equal(testutils.ExpectedNumOfSecrets))
+			g.Expect(updatedSecret.Data).NotTo(HaveKey("old-key"))
+		}).Should(Succeed())
+	})
+
+	It("should leave an existing Kubernetes secret unchanged when it is not managed by this BitwardenSecret", func() {
+		fixture.SetupDefaultCtrlMocks(false, nil)
+
+		_, err := fixture.CreateDefaultAuthSecret(namespace)
+		Expect(err).NotTo(HaveOccurred())
+
+		bwSecret, err := fixture.CreateDefaultBitwardenSecret(namespace, fixture.SecretMap)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(bwSecret).NotTo(BeNil())
+
+		existingSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      testutils.SynchronizedSecretName,
+				Namespace: namespace,
+				Labels:    map[string]string{controller.LabelBwSecret: "some-other-uid"},
+			},
+			Data: map[string][]byte{
+				"old-key": []byte("old-value"),
+			},
+		}
+		Expect(fixture.K8sClient.Create(fixture.Ctx, existingSecret)).Should(Succeed())
+		Eventually(func() error {
+			return fixture.K8sClient.Get(fixture.Ctx, types.NamespacedName{Name: testutils.SynchronizedSecretName, Namespace: namespace}, &corev1.Secret{})
+		}).Should(Succeed())
+
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Name: testutils.BitwardenSecretName, Namespace: namespace}}
+
+		result, err := fixture.Reconciler.Reconcile(fixture.Ctx, req)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("is not managed by BitwardenSecret"))
+		Expect(result.RequeueAfter).To(Equal(time.Duration(fixture.Reconciler.RefreshIntervalSeconds) * time.Second))
+
+		// Read directly from the API server so the assertions see what the reconciler wrote
+		apiReader, err := client.New(fixture.Cfg, client.Options{Scheme: fixture.Reconciler.Scheme})
+		Expect(err).NotTo(HaveOccurred())
+
+		unchangedSecret := &corev1.Secret{}
+		Expect(apiReader.Get(fixture.Ctx, types.NamespacedName{Name: testutils.SynchronizedSecretName, Namespace: namespace}, unchangedSecret)).Should(Succeed())
+		Expect(unchangedSecret.Data).To(Equal(map[string][]byte{"old-key": []byte("old-value")}))
+		Expect(unchangedSecret.Labels[controller.LabelBwSecret]).To(Equal("some-other-uid"))
+
+		updatedBwSecret := &operatorsv1.BitwardenSecret{}
+		Expect(apiReader.Get(fixture.Ctx, types.NamespacedName{Name: testutils.BitwardenSecretName, Namespace: namespace}, updatedBwSecret)).Should(Succeed())
+		condition := apimeta.FindStatusCondition(updatedBwSecret.Status.Conditions, "FailedSync")
+		Expect(condition).NotTo(BeNil())
+		Expect(condition.Status).To(Equal(metav1.ConditionFalse))
+		Expect(condition.Message).To(ContainSubstring("is not managed by BitwardenSecret"))
+	})
+
+	It("should leave an existing unlabeled Kubernetes secret unchanged", func() {
+		fixture.SetupDefaultCtrlMocks(false, nil)
+
+		_, err := fixture.CreateDefaultAuthSecret(namespace)
+		Expect(err).NotTo(HaveOccurred())
+
+		_, err = fixture.CreateDefaultBitwardenSecret(namespace, fixture.SecretMap)
+		Expect(err).NotTo(HaveOccurred())
+
+		existingSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      testutils.SynchronizedSecretName,
+				Namespace: namespace,
+			},
+			Data: map[string][]byte{
+				"old-key": []byte("old-value"),
+			},
+		}
+		Expect(fixture.K8sClient.Create(fixture.Ctx, existingSecret)).Should(Succeed())
+		Eventually(func() error {
+			return fixture.K8sClient.Get(fixture.Ctx, types.NamespacedName{Name: testutils.SynchronizedSecretName, Namespace: namespace}, &corev1.Secret{})
+		}).Should(Succeed())
+
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Name: testutils.BitwardenSecretName, Namespace: namespace}}
+
+		_, err = fixture.Reconciler.Reconcile(fixture.Ctx, req)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("is not managed by BitwardenSecret"))
+
+		// Read directly from the API server so the assertions see what the reconciler wrote
+		apiReader, err := client.New(fixture.Cfg, client.Options{Scheme: fixture.Reconciler.Scheme})
+		Expect(err).NotTo(HaveOccurred())
+
+		unchangedSecret := &corev1.Secret{}
+		Expect(apiReader.Get(fixture.Ctx, types.NamespacedName{Name: testutils.SynchronizedSecretName, Namespace: namespace}, unchangedSecret)).Should(Succeed())
+		Expect(unchangedSecret.Data).To(Equal(map[string][]byte{"old-key": []byte("old-value")}))
+		Expect(unchangedSecret.Labels).NotTo(HaveKey(controller.LabelBwSecret))
 	})
 
 	It("should sync all secrets with partial mapping when OnlyMappedSecrets is false", func() {
