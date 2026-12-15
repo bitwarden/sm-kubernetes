@@ -22,5 +22,9 @@
   },
   "scripts": {
     "prepare": "husky"
+  },
+  "packageManager": "pnpm@12.21.0",
+  "engines": {
+    "pnpm": ">=12.21.0"
   }
 }
