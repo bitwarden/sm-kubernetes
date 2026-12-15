@@ -8,7 +8,7 @@
 * @bitwarden/team-secrets-manager-dev
 
 ## Docker-related files
-**/Dockerfile @bitwarden/dept-bre @bitwarden/team-appsec
-**/.dockerignore @bitwarden/dept-bre @bitwarden/team-appsec
-**/entrypoint.sh @bitwarden/dept-bre @bitwarden/team-appsec
-**/docker-compose.yml @bitwarden/dept-bre @bitwarden/team-appsec
+**/Dockerfile @bitwarden/team-build-tooling @bitwarden/team-appsec
+**/.dockerignore @bitwarden/team-build-tooling @bitwarden/team-appsec
+**/entrypoint.sh @bitwarden/team-build-tooling @bitwarden/team-appsec
+**/docker-compose.yml @bitwarden/team-build-tooling @bitwarden/team-appsec
