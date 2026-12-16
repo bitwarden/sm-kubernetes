@@ -108,12 +108,31 @@ endif
 
 ##@ Development
 
+.PHONY: strip-lto
+strip-lto: ## Strip LLVM LTO bitcode from prebuilt Bitwarden SDK static lib (workaround for newer Go toolchains).
+	@go mod download github.com/bitwarden/sdk-go/v2 >/dev/null 2>&1
+	@modcache=$$(go env GOMODCACHE); \
+	find "$$modcache/github.com/bitwarden/sdk-go" -type f -name 'libbitwarden_c.a' 2>/dev/null | while read -r lib; do \
+		chmod u+w "$$(dirname "$$lib")" "$$lib" 2>/dev/null; \
+		if command -v objcopy >/dev/null 2>&1; then \
+			objcopy -w \
+				--remove-section='.llvmbc' \
+				--remove-section='.llvmcmd' \
+				--remove-section='.llvm.lto*' \
+				--remove-section='.gnu.lto_*' \
+				--remove-section='.gnu.debuglto_*' \
+				"$$lib" 2>/dev/null || true; \
+		elif command -v strip >/dev/null 2>&1; then \
+			strip -R .llvmbc -R .llvmcmd -R .llvm.lto "$$lib" 2>/dev/null || true; \
+		fi; \
+	done
+
 .PHONY: manifests
-manifests: controller-gen ## Generate WebhookConfiguration, ClusterRole and CustomResourceDefinition objects.
+manifests: controller-gen strip-lto ## Generate WebhookConfiguration, ClusterRole and CustomResourceDefinition objects.
 	$(CONTROLLER_GEN) rbac:roleName=manager-role crd webhook paths="./..." output:crd:artifacts:config=config/crd/bases
 
 .PHONY: generate
-generate: controller-gen ## Generate code containing DeepCopy, DeepCopyInto, and DeepCopyObject method implementations.
+generate: controller-gen strip-lto ## Generate code containing DeepCopy, DeepCopyInto, and DeepCopyObject method implementations.
 	$(CONTROLLER_GEN) object:headerFile="hack/boilerplate.go.txt" paths="./..."
 
 .PHONY: fmt
