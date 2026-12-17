@@ -1,0 +1,154 @@
+name: Test with sdk-sm
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      sdk_sm_ref:
+        description: "sdk-sm branch or commit SHA to use for libbitwarden_c artifacts (defaults to main)"
+        required: false
+        default: "main"
+        type: string
+      sdk_sm_repository:
+        description: "sdk-sm repository to download artifacts from"
+        required: false
+        default: "bitwarden/sdk-sm"
+        type: string
+
+jobs:
+  build-and-test:
+    name: Build image and test with sdk-sm
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+    env:
+      _IMAGE_NAME: sm-operator-sdk-sm-test
+      _SDK_SM_REF: ${{ inputs.sdk_sm_ref || 'main' }}
+      _SDK_SM_REPOSITORY: ${{ inputs.sdk_sm_repository || 'bitwarden/sdk-sm' }}
+
+    steps:
+      - name: Check out sm-kubernetes repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve sdk-sm ref type
+        id: resolve-ref
+        env:
+          SDK_SM_REF: ${{ env._SDK_SM_REF }}
+        run: |
+          set -euo pipefail
+          if [[ "$SDK_SM_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "commit=$SDK_SM_REF" >> "$GITHUB_OUTPUT"
+            echo "branch=" >> "$GITHUB_OUTPUT"
+          else
+            echo "branch=$SDK_SM_REF" >> "$GITHUB_OUTPUT"
+            echo "commit=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download libbitwarden_c artifact from sdk-sm
+        uses: bitwarden/gh-actions/download-artifacts@main
+        with:
+          github_token: ${{ github.token }}
+          repo: ${{ env._SDK_SM_REPOSITORY }}
+          workflow: build-rust-cross-platform.yml
+          workflow_conclusion: success
+          branch: ${{ steps.resolve-ref.outputs.branch }}
+          commit: ${{ steps.resolve-ref.outputs.commit }}
+          artifacts: libbitwarden_c_files-x86_64-unknown-linux-musl
+          path: ${{ runner.temp }}/sdk-sm-lib
+
+      - name: Override libbitwarden_c for host tests
+        run: |
+          set -euo pipefail
+
+          lib_path="$(find "$RUNNER_TEMP/sdk-sm-lib" -type f -name 'libbitwarden_c.a' | head -n 1)"
+          if [ -z "$lib_path" ]; then
+            echo "::error::libbitwarden_c.a not found in downloaded artifact"
+            exit 1
+          fi
+
+          go mod download github.com/bitwarden/sdk-go/v2
+          modcache="$(go env GOMODCACHE)"
+          found=0
+          while IFS= read -r lib; do
+            chmod u+w "$(dirname "$lib")" "$lib" 2>/dev/null || true
+            cp "$lib_path" "$lib"
+            found=1
+          done < <(find "$modcache/github.com/bitwarden/sdk-go" -type f -path '*/linux-x64/libbitwarden_c.a' 2>/dev/null)
+
+          if [ "$found" -ne 1 ]; then
+            echo "::error::Could not find sdk-go linux-x64 libbitwarden_c.a in module cache"
+            exit 1
+          fi
+
+          mkdir -p "$GITHUB_WORKSPACE/hack/libbitwarden_c"
+          cp "$lib_path" "$GITHUB_WORKSPACE/hack/libbitwarden_c/libbitwarden_c.a"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
+
+      - name: Test operator
+        id: test
+        run: |
+          sudo apt update && sudo apt install musl-tools -y
+          make setup
+          make test
+
+      - name: Build Docker image
+        id: build-docker
+        uses: docker/build-push-action@d08e5c354a6adb9ed34480a06d141179aa583294 # v7.0.0
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: ${{ env._IMAGE_NAME }}:test
+
+      - name: Create kind cluster
+        uses: helm/kind-action@92086f6be054225fa813e0a4b13787fc9088faab # v1.13.0
+
+      - name: Smoke test image
+        id: smoke-test
+        env:
+          IMAGE: ${{ env._IMAGE_NAME }}:test
+        run: |
+          kind load docker-image "$IMAGE" --name "$(kind get clusters)"
+          make deploy IMG="$IMAGE"
+
+          count=0
+          while [[ $(kubectl get pods --namespace sm-operator-system --selector control-plane=controller-manager --output jsonpath="{.items[*].status.containerStatuses[*].ready}") != "true" ]]; do
+            sleep 1;
+            count=$((count+1))
+            if [[ $count -ge 30 ]]; then
+              break
+            fi
+          done
+
+          echo "*****DEPLOYMENTS*****"
+          kubectl get deployments --namespace sm-operator-system
+
+          if [[ $(kubectl get deployments --namespace sm-operator-system --output jsonpath="{.items[0].status.readyReplicas}") != "1" ]]; then
+            echo "::warning::Deployment not 1/1 ready, showing logs..."
+            kubectl logs --namespace sm-operator-system --selector control-plane=controller-manager --all-containers
+          fi
+
+          echo "*****PODS*****"
+          pods=$(kubectl get pods --namespace sm-operator-system --selector control-plane=controller-manager | grep 1/1)
+          echo "$pods"
+
+          if [[ -z "$pods" ]]; then
+            echo "::error::No pods found."
+            exit 1
+          fi
+
+          echo "*****OPERATOR OK*****"
+
+      - name: Clean up
+        if: always()
+        run: |
+          make undeploy || true
+          kind delete cluster || true
