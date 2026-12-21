@@ -92,6 +92,10 @@ type BitwardenSecretStatus struct {
 	// +operator-sdk:csv:customresourcedefinitions:type=status
 	LastSuccessfulSyncTime metav1.Time `json:"lastSuccessfulSyncTime,omitempty"`
 
+	// ObservedGeneration is the BitwardenSecret generation applied by the last successful sync
+	// +operator-sdk:csv:customresourcedefinitions:type=status
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
 	// Conditions store the status conditions of the BitwardenSecret instances
 	// +operator-sdk:csv:customresourcedefinitions:type=status
 	Conditions []metav1.Condition `json:"conditions,omitempty" patchStrategy:"merge" patchMergeKey:"type" protobuf:"bytes,1,rep,name=conditions"`

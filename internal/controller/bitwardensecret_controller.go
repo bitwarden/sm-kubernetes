@@ -22,9 +22,11 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -47,6 +49,12 @@ const (
 	AnnotationSyncTime  = "k8s.bitwarden.com/sync-time"
 	AnnotationCustomMap = "k8s.bitwarden.com/custom-map"
 )
+
+// appliedDataHashes maps a BitwardenSecret's types.NamespacedName to the SHA-256 of the K8s Secret
+// data it last wrote, so out-of-band edits can be detected. It is kept in memory rather than in an
+// annotation because a hash of a low-entropy secret value can be brute-forced. An empty map after a
+// restart makes every BitwardenSecret do one full sync.
+var appliedDataHashes sync.Map
 
 // BitwardenSecretReconciler reconciles a BitwardenSecret object
 type BitwardenSecretReconciler struct {
@@ -82,6 +90,7 @@ func (r *BitwardenSecretReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		//Error was due to missing item
 		if k8serrors.IsNotFound(err) {
 			logger.Info(fmt.Sprintf("%s/%s was deleted.", req.NamespacedName.Namespace, req.Name))
+			appliedDataHashes.Delete(req.NamespacedName)
 			return ctrl.Result{}, nil
 		}
 
@@ -99,11 +108,16 @@ func (r *BitwardenSecretReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 
 	lastSync := bwSecret.Status.LastSuccessfulSyncTime
+	generation := bwSecret.Generation
 
-	// If the K8s Secret doesn't exist, force a full sync so it gets recreated
-	// regardless of whether Bitwarden reports changes since the last sync.
+	// Bitwarden's delta only reports changes made in Bitwarden. If the K8s Secret is missing, the spec
+	// changed since the last sync, or the Secret's data was edited, force a full sync to rebuild it.
 	existingK8sSecret := &corev1.Secret{}
-	if err := r.Get(ctx, types.NamespacedName{Name: bwSecret.Spec.SecretName, Namespace: req.NamespacedName.Namespace}, existingK8sSecret); err != nil && k8serrors.IsNotFound(err) {
+	if err := r.Get(ctx, types.NamespacedName{Name: bwSecret.Spec.SecretName, Namespace: req.NamespacedName.Namespace}, existingK8sSecret); err != nil {
+		if k8serrors.IsNotFound(err) {
+			lastSync = metav1.Time{}
+		}
+	} else if bwSecret.Status.ObservedGeneration != generation || !matchesAppliedData(req.NamespacedName, existingK8sSecret.Data) {
 		lastSync = metav1.Time{}
 	}
 
@@ -217,8 +231,9 @@ func (r *BitwardenSecretReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 				RequeueAfter: time.Duration(r.RefreshIntervalSeconds) * time.Second,
 			}, logError
 		}
+		appliedDataHashes.Store(req.NamespacedName, hashSecretData(k8sSecret.Data))
 
-		if logError := r.LogCompletion(logger, ctx, bwSecret, fmt.Sprintf("Completed sync for %s/%s", req.NamespacedName.Namespace, req.Name)); logError != nil {
+		if logError := r.LogCompletion(logger, ctx, bwSecret, generation, fmt.Sprintf("Completed sync for %s/%s", req.NamespacedName.Namespace, req.Name)); logError != nil {
 			return ctrl.Result{
 				RequeueAfter: time.Duration(r.RefreshIntervalSeconds) * time.Second,
 			}, logError
@@ -275,7 +290,9 @@ func (r *BitwardenSecretReconciler) LogError(logger logr.Logger, ctx context.Con
 	return err
 }
 
-func (r *BitwardenSecretReconciler) LogCompletion(logger logr.Logger, ctx context.Context, bwSecret *operatorsv1.BitwardenSecret, message string) error {
+// observedGeneration is the generation read at the start of the reconcile, not after the re-fetch below,
+// so a spec change made during the sync is not marked as applied.
+func (r *BitwardenSecretReconciler) LogCompletion(logger logr.Logger, ctx context.Context, bwSecret *operatorsv1.BitwardenSecret, observedGeneration int64, message string) error {
 	logger.Info(message)
 
 	// Re-fetch to get the latest version before status update to avoid conflict errors
@@ -295,6 +312,7 @@ func (r *BitwardenSecretReconciler) LogCompletion(logger logr.Logger, ctx contex
 	}
 
 	bwSecret.Status.LastSuccessfulSyncTime = metav1.Time{Time: time.Now().UTC()}
+	bwSecret.Status.ObservedGeneration = observedGeneration
 
 	apimeta.SetStatusCondition(&bwSecret.Status.Conditions, completeCondition)
 	if updateErr := r.Status().Update(ctx, bwSecret); updateErr != nil {
@@ -516,6 +534,17 @@ func ApplySecretMap(secrets map[string][]byte, bwSecret *operatorsv1.BitwardenSe
 
 		k8sSecret.Data[targetKey] = secret
 	}
+}
+
+// encoding/json sorts map keys, so equal data always yields the same hash.
+func hashSecretData(data map[string][]byte) [sha256.Size]byte {
+	b, _ := json.Marshal(data)
+	return sha256.Sum256(b)
+}
+
+func matchesAppliedData(name types.NamespacedName, data map[string][]byte) bool {
+	applied, ok := appliedDataHashes.Load(name)
+	return ok && applied.([sha256.Size]byte) == hashSecretData(data)
 }
 
 // FindSecretMapByBwSecretId returns the SecretMap entry with the specified BwSecretId, if found.
