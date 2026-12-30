@@ -39,6 +39,15 @@ For manual Linux setups:
 - An [access token](https://bitwarden.com/help/access-tokens/) for a Secrets Manager machine account tied to the projects you want to pull.
 - A [Kind Cluster](https://kind.sigs.k8s.io/docs/user/quick-start/) or other local Kubernetes environment with Kubectl pointed to it as the current context for local development.
 
+### Git hooks (Node.js tooling)
+
+Formatting on commit is handled by [Husky](https://typicode.github.io/husky/), lint-staged, and Prettier, which are managed with [pnpm](https://pnpm.io/). The pnpm version is pinned in `package.json` (`packageManager`) and installed through [Corepack](https://github.com/nodejs/corepack), which is bundled with Node.js up to version 24. Node.js 22.22.1 or later is required. On Node.js 25 and later, install Corepack first with `npm install -g corepack`. Don't install pnpm globally; Corepack provides the pinned version.
+
+```bash
+corepack enable
+pnpm install --frozen-lockfile
+```
+
 ### Recommended
 
 - [Bitwarden Secrets Manager CLI](https://github.com/bitwarden/sdk/releases)
